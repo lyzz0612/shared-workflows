@@ -1,0 +1,15 @@
+name: debug-b 最小对照
+on:
+  workflow_dispatch:
+    inputs:
+      group:
+        description: '对照用输入'
+        required: false
+        default: 'cf/r2'
+permissions:
+  contents: read
+jobs:
+  echo:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "debug-b ok group=${{ inputs.group }}"
