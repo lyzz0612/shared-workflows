@@ -106,7 +106,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-      - name: 拉取（故意缺 id-token: write）
+      - name: '拉取（故意缺 id-token: write）'
         id: fetch
         uses: ./fetch-secrets
         continue-on-error: true
