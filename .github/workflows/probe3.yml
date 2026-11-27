@@ -1,0 +1,21 @@
+name: probe3 步骤结构
+on:
+  workflow_dispatch:
+    inputs:
+      group:
+        description: '对照输入'
+        required: false
+        default: 'cf/r2'
+jobs:
+  echo:
+    runs-on: ubuntu-latest
+    steps:
+      - name: '拉取（stub）'
+        id: fetch
+        run: echo stub
+        continue-on-error: true
+      - name: 断言按预期失败
+        if: ${{ always() }}
+        env:
+          TEST_GROUP: ${{ inputs.group }}
+        run: echo "stub $TEST_GROUP"

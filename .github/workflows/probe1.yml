@@ -1,0 +1,13 @@
+name: probe1 job级权限
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  echo:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - run: echo ok
