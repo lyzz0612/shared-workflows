@@ -1,0 +1,260 @@
+name: fetch-secrets
+description: 按仓库 GitHub OIDC 身份从 Secret Gate（deploy-center）两跳拉取密钥，归一化为大写环境变量写入当前 job；调用方仓库零 secret
+branding:
+  icon: lock
+  color: blue
+
+inputs:
+  group:
+    description: 密钥组路径（如 cf/r2），只导出该组及子孙；留空导出全部已授权
+    required: false
+    default: ''
+  gate-url:
+    description: Secret Gate 服务地址
+    required: false
+    default: 'https://secret-gate.skyup.top'
+  audience:
+    description: OIDC audience；留空等于 gate-url
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: 健康检查
+      shell: bash
+      env:
+        GATE_URL: ${{ inputs.gate-url }}
+      run: |
+        GATE_URL="${GATE_URL%/}"
+        if [[ ! "$GATE_URL" =~ ^https?:// ]]; then
+          echo "::error::gate-url 必须以 http:// 或 https:// 开头（当前：$GATE_URL）"
+          exit 1
+        fi
+        printf '%s' "$GATE_URL" > "$RUNNER_TEMP/gate-url"
+
+        code=$(curl -sS -o "$RUNNER_TEMP/gate-healthz.json" -w '%{http_code}' --max-time 20 "$GATE_URL/healthz" || true)
+        echo "GET /healthz → HTTP $code"
+        cat "$RUNNER_TEMP/gate-healthz.json" 2>/dev/null || true
+        echo
+        if [ "$code" != "200" ]; then
+          echo "::error::服务不可达（$GATE_URL/healthz 返回 ${code:-000}）——检查地址拼写、部署、反代与 HTTPS 证书"
+          exit 1
+        fi
+
+    - name: 取 GitHub OIDC 令牌
+      shell: bash
+      env:
+        GATE_AUDIENCE: ${{ inputs.audience }}
+      run: |
+        GATE_URL=$(cat "$RUNNER_TEMP/gate-url")
+        if [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+          echo "::error::取不到 OIDC 请求变量——调用方 job 必须声明 permissions: id-token: write"
+          exit 1
+        fi
+
+        AUDIENCE="$GATE_URL"
+        [ -n "$GATE_AUDIENCE" ] && AUDIENCE="$GATE_AUDIENCE"
+        ENC_AUD=$(jq -rn --arg a "$AUDIENCE" '$a | @uri')
+
+        TOKEN=$(curl -sS --max-time 20 \
+          -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+          "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$ENC_AUD" | jq -r '.value // empty')
+        if [ -z "$TOKEN" ]; then
+          echo "::error::取不到 OIDC 令牌——检查 job 的 id-token: write 权限，以及 audience（$AUDIENCE）是否会被 gate 准入规则接受"
+          exit 1
+        fi
+        printf '%s' "$TOKEN" > "$RUNNER_TEMP/gate-oidc-token"
+        chmod 600 "$RUNNER_TEMP/gate-oidc-token"
+
+        # claims 摘要（不含敏感信息），用于对照 gate 后台的准入规则
+        payload=$(printf '%s' "$TOKEN" | cut -d. -f2)
+        case $(( ${#payload} % 4 )) in 2) payload="$payload==" ;; 3) payload="$payload=" ;; esac
+        echo "── 本次令牌关键 claims（对照 gate 后台准入规则）──"
+        printf '%s' "$payload" | tr '_-' '/+' | base64 -d 2>/dev/null \
+          | jq '{iss, aud, repository_owner, repository, repository_id, event_name, ref, actor}' \
+          || echo '(claims 解析失败，不影响后续流程)'
+
+    - name: 换票（POST /v1/auth）
+      shell: bash
+      run: |
+        GATE_URL=$(cat "$RUNNER_TEMP/gate-url")
+        code=$(curl -sS -o "$RUNNER_TEMP/gate-auth.json" -w '%{http_code}' --max-time 20 \
+          -X POST -H "Authorization: Bearer $(cat "$RUNNER_TEMP/gate-oidc-token")" \
+          "$GATE_URL/v1/auth" || true)
+        echo "POST /v1/auth → HTTP $code"
+        cat "$RUNNER_TEMP/gate-auth.json" 2>/dev/null || true
+        echo
+
+        case "$code" in
+          200) ;;
+          401)
+            echo "::error::换票 401：OIDC 令牌无效——服务端验签失败（检查 gate 服务器时间、对 token.actions.githubusercontent.com 的出网访问）"
+            exit 1 ;;
+          403)
+            echo "::error::换票 403：身份未被准入规则接受——去 gate 后台检查 github_oidc 实例规则是否覆盖本仓库（repository_owner / repository / event_name，event_name 需包含本 workflow 的触发事件）"
+            exit 1 ;;
+          429)
+            echo "::error::换票 429：触发限流（每 IP 每分钟 10 次换票）——稍等重跑，或减少同 job 内的拉取次数"
+            exit 1 ;;
+          *)
+            echo "::error::换票意外状态 ${code:-000}"
+            exit 1 ;;
+        esac
+
+        V1TOKEN=$(jq -r '.token // empty' "$RUNNER_TEMP/gate-auth.json")
+        if [ -z "$V1TOKEN" ]; then
+          echo "::error::换票 200 但响应缺 token 字段"
+          exit 1
+        fi
+        printf '%s' "$V1TOKEN" > "$RUNNER_TEMP/gate-v1-token"
+        chmod 600 "$RUNNER_TEMP/gate-v1-token"
+
+        DISPLAY=$(jq -r '.display // "?"' "$RUNNER_TEMP/gate-auth.json")
+        ROLE=$(jq -r '.role // "?"' "$RUNNER_TEMP/gate-auth.json")
+        printf 'display=%s\nrole=%s\n' "$DISPLAY" "$ROLE" > "$RUNNER_TEMP/gate-auth-meta"
+        echo "换票成功：display=$DISPLAY role=$ROLE expires_in=$(jq -r '.expires_in // "?"' "$RUNNER_TEMP/gate-auth.json")s"
+
+        if [ "$ROLE" = "guest" ]; then
+          echo "::warning::本仓库身份是 guest——导出只能拿到 key 名与假值（下一步会失败并给出清单）"
+        fi
+
+    - name: 导出密钥并写入环境（GET /v1/export）
+      shell: bash
+      env:
+        GATE_GROUP: ${{ inputs.group }}
+      run: |
+        GATE_URL=$(cat "$RUNNER_TEMP/gate-url")
+        URL="$GATE_URL/v1/export"
+        if [ -n "$GATE_GROUP" ]; then
+          URL="$URL?group=$(jq -rn --arg g "$GATE_GROUP" '$g | @uri')"
+        fi
+        echo "GET $URL"
+
+        code=$(curl -sS -o "$RUNNER_TEMP/gate-export.json" -w '%{http_code}' --max-time 20 \
+          -H "Authorization: Bearer $(cat "$RUNNER_TEMP/gate-v1-token")" \
+          "$URL" || true)
+        echo "GET /v1/export → HTTP $code"
+
+        case "$code" in
+          200) ;;
+          401)
+            echo "::error::导出 401：短期令牌无效或过期（换票与导出之间隔太久，TTL 默认 120s）"
+            exit 1 ;;
+          403)
+            echo "::error::导出 403：用户不存在（换票后用户被删？）重跑一次"
+            exit 1 ;;
+          *)
+            echo "::error::导出意外状态 ${code:-000}"
+            cat "$RUNNER_TEMP/gate-export.json" 2>/dev/null || true
+            exit 1 ;;
+        esac
+
+        if ! jq -e '.secrets | type == "array"' "$RUNNER_TEMP/gate-export.json" > /dev/null 2>&1; then
+          echo "::error::导出响应里 secrets 不是数组——gate 版本过旧（需含「导出改数组形态」的提交 3a19ddf 及以后）"
+          cat "$RUNNER_TEMP/gate-export.json" 2>/dev/null || true
+          exit 1
+        fi
+
+        COUNT=$(jq '.secrets | length' "$RUNNER_TEMP/gate-export.json")
+        MASKED=$(jq -r '.masked' "$RUNNER_TEMP/gate-export.json")
+
+        if [ "$MASKED" = "true" ]; then
+          NAMES=$(jq -r '.secrets | map("\(.group)/\(.key)") | join("\n")' "$RUNNER_TEMP/gate-export.json")
+          {
+            echo "## Secret Gate：guest 身份被拒绝"
+            echo ""
+            echo "本仓库身份是 guest，只拿到 key 名与假值。提级 normal 后即可取的完整清单："
+            echo ""
+            echo '```'
+            echo "$NAMES"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::masked=true：本仓库身份是 guest——去 gate 后台「用户」页把该身份提级 normal（可取清单见 Step Summary）"
+          exit 1
+        fi
+
+        if [ "$COUNT" = "0" ]; then
+          HINT="没有任何授权"
+          if [ -n "$GATE_GROUP" ]; then
+            HINT="没有组 $GATE_GROUP 的授权，或 group 路径拼错"
+          fi
+          echo "::error::认证、准入、登记全部通过，但导出 0 条：$HINT——去 gate 后台「授权」页给本仓库身份授一个密钥组"
+          exit 1
+        fi
+
+        # 归一命名：env 名 = 大写( group + "/" + key )，非 [A-Z0-9] 一律转 "_"
+        declare -A seen=()
+        declare -a rows=()
+        for ((i = 0; i < COUNT; i++)); do
+          g=$(jq -r ".secrets[$i].group" "$RUNNER_TEMP/gate-export.json")
+          k=$(jq -r ".secrets[$i].key" "$RUNNER_TEMP/gate-export.json")
+          if [ "$g" = "null" ] || [ "$k" = "null" ] || [ -z "$g" ] || [ -z "$k" ]; then
+            echo "::error::第 $((i + 1)) 条密钥的 group/key 字段异常（$g / $k）"
+            exit 1
+          fi
+          env_name=$(printf '%s/%s' "$g" "$k" | tr 'a-z' 'A-Z' | tr -c 'A-Z0-9' '_')
+          if [ -z "$env_name" ] || ! [[ "$env_name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+            echo "::error::归一化后的 env 名不合法（$env_name ← $g/$k）——组路径不能以数字开头"
+            exit 1
+          fi
+          if [ -n "${seen[$env_name]:-}" ]; then
+            echo "::error::归一化后撞名：${seen[$env_name]} 与 $g/$k 都映射到 $env_name——用 group 参数分开取，或修改 gate 侧命名"
+            exit 1
+          fi
+          seen[$env_name]="$g/$k"
+
+          val_file="$RUNNER_TEMP/gate-val-$i"
+          if ! jq -e ".secrets[$i].value | type == \"string\"" "$RUNNER_TEMP/gate-export.json" > /dev/null 2>&1; then
+            echo "::error::第 $((i + 1)) 条密钥（$g/$k）的 value 不是字符串"
+            exit 1
+          fi
+          jq -j ".secrets[$i].value" "$RUNNER_TEMP/gate-export.json" > "$val_file"
+
+          # 逐行 add-mask（多行值按行遮蔽）
+          while IFS= read -r line || [ -n "$line" ]; do
+            [ -n "$line" ] && echo "::add-mask::$line"
+          done < "$val_file"
+
+          # 跨调用覆盖检测：同名但值不同 → 拒绝静默覆盖
+          existing="${!env_name:-}"
+          if [ -n "$existing" ]; then
+            if printf '%s' "$existing" | cmp -s - "$val_file"; then
+              echo "· $env_name 与已写入值相同（幂等重取），跳过"
+            else
+              echo "::error::拒绝覆盖已存在的 env 变量 $env_name（已有不同值：来自更早一次 fetch-secrets 或 workflow/job 级 env）——要同名请用不同 group 分开取"
+              exit 1
+            fi
+          else
+            delim="GATE_EOF_${i}_${RANDOM}"
+            {
+              echo "${env_name}<<${delim}"
+              cat "$val_file"
+              echo ""
+              echo "${delim}"
+            } >> "$GITHUB_ENV"
+            echo "· $g/$k → 环境变量 $env_name"
+          fi
+          rows+=("| \`$g\` | \`$k\` | \`$env_name\` |")
+          rm -f "$val_file"
+        done
+
+        DISPLAY=$(sed -n 's/^display=//p' "$RUNNER_TEMP/gate-auth-meta" | head -n1)
+        ROLE=$(sed -n 's/^role=//p' "$RUNNER_TEMP/gate-auth-meta" | head -n1)
+        {
+          echo "## Secret Gate"
+          echo ""
+          echo "- 服务：$GATE_URL"
+          echo "- 身份：$DISPLAY（role: $ROLE）"
+          echo "- 组过滤：${GATE_GROUP:-（未指定，全部已授权）}"
+          echo "- 共写入 $COUNT 个环境变量（值已 add-mask，日志显示 ***）"
+          echo ""
+          echo "| 组 | key | 环境变量名 |"
+          echo "|---|---|---|"
+          printf '%s\n' "${rows[@]}"
+        } >> "$GITHUB_STEP_SUMMARY"
+
+        rm -f "$RUNNER_TEMP/gate-oidc-token" "$RUNNER_TEMP/gate-v1-token" \
+          "$RUNNER_TEMP/gate-auth.json" "$RUNNER_TEMP/gate-auth-meta" \
+          "$RUNNER_TEMP/gate-export.json" "$RUNNER_TEMP/gate-healthz.json" "$RUNNER_TEMP/gate-url"
+        echo "✅ 已写入 $COUNT 个密钥到 job 环境变量"

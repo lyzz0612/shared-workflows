@@ -1,0 +1,139 @@
+name: fetch-secrets 自测
+
+# 手动触发，验证 ./fetch-secrets 的全链路与失败分支：
+#   all-green   ：取 cf/r2（默认）→ 校验 env 变量 + 幂等重取（需 gate 侧完成「两跑接入」配置后才转绿）
+#   bad-url     ：坏地址 → 应失败于健康检查（无需 gate 配置）
+#   no-id-token ：缺 id-token: write → 应失败于取令牌（无需 gate 配置）
+#   bogus-group ：不存在的组 → 应失败于 0 条导出（无需 gate 配置）
+# 正向用例失败时按错误注解对号入座：403=准入规则、0 条=去授权、masked=去提级
+
+on:
+  workflow_dispatch:
+    inputs:
+      group:
+        description: '要测的密钥组（默认 cf/r2；留空测全部已授权）'
+        required: false
+        default: 'cf/r2'
+
+permissions:
+  contents: read
+
+jobs:
+  all-green:
+    name: 全链路取密钥 + 幂等重取
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 第一次拉取
+        id: fetch1
+        uses: ./fetch-secrets
+        with:
+          group: ${{ inputs.group }}
+
+      - name: 校验环境变量（不打印值）
+        env:
+          TEST_GROUP: ${{ inputs.group }}
+        run: |
+          fail=0
+          if [ -z "$TEST_GROUP" ] || [ "$TEST_GROUP" = "cf/r2" ]; then
+            for v in CF_R2_ACCESS_KEY_ID CF_R2_ACCOUNT_ID CF_R2_SECRET_ACCESS_KEY; do
+              val="${!v:-}"
+              if [ -z "$val" ]; then
+                echo "::error::环境变量 $v 未设置"
+                fail=1
+              elif [ "$val" = "fake_value" ]; then
+                echo "::error::环境变量 $v 是假值（身份还是 guest？）"
+                fail=1
+              else
+                echo "· $v 已设置（长度 ${#val}）"
+              fi
+            done
+          else
+            echo "· 非默认组（$TEST_GROUP），变量清单见拉取步骤的 Step Summary"
+          fi
+          [ "$fail" = "0" ] || exit 1
+
+      - name: 遮蔽探针（合成值；下面一行日志应显示为 ***）
+        run: |
+          probe="GATE_MASK_PROBE_$RANDOM"
+          echo "::add-mask::$probe"
+          echo "遮蔽自检（应显示 *** 而非原值）：$probe"
+
+      - name: 第二次拉取（幂等重取）
+        id: fetch2
+        uses: ./fetch-secrets
+        with:
+          group: ${{ inputs.group }}
+
+      - name: 重取后变量仍可用
+        env:
+          TEST_GROUP: ${{ inputs.group }}
+        run: |
+          if [ -z "$TEST_GROUP" ] || [ "$TEST_GROUP" = "cf/r2" ]; then
+            [ -n "${CF_R2_ACCESS_KEY_ID:-}" ] || { echo "::error::幂等重取后 CF_R2_ACCESS_KEY_ID 丢失"; exit 1; }
+          fi
+          echo "✅ 两次拉取幂等通过"
+
+  bad-url:
+    name: 坏地址应失败
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: 拉取（故意坏地址）
+        id: fetch
+        uses: ./fetch-secrets
+        with:
+          gate-url: https://secret-gate.invalid
+        continue-on-error: true
+      - name: 断言按预期失败
+        if: ${{ always() }}
+        run: |
+          [ "${{ steps.fetch.outcome }}" = "failure" ] \
+            || { echo "::error::坏地址应失败，实际 outcome=${{ steps.fetch.outcome }}"; exit 1; }
+          echo "✅ 坏地址被正确拒绝"
+
+  no-id-token:
+    name: 缺 id-token 权限应失败
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: 拉取（故意缺 id-token: write）
+        id: fetch
+        uses: ./fetch-secrets
+        continue-on-error: true
+      - name: 断言按预期失败
+        if: ${{ always() }}
+        run: |
+          [ "${{ steps.fetch.outcome }}" = "failure" ] \
+            || { echo "::error::缺权限应失败，实际 outcome=${{ steps.fetch.outcome }}"; exit 1; }
+          echo "✅ 缺 id-token: write 被正确拒绝"
+
+  bogus-group:
+    name: 不存在的组应失败
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: 拉取（不存在的组）
+        id: fetch
+        uses: ./fetch-secrets
+        with:
+          group: no/such-group
+        continue-on-error: true
+      - name: 断言按预期失败
+        if: ${{ always() }}
+        run: |
+          [ "${{ steps.fetch.outcome }}" = "failure" ] \
+            || { echo "::error::空导出应失败，实际 outcome=${{ steps.fetch.outcome }}"; exit 1; }
+          echo "✅ 空导出被正确拒绝（注：身份未完成 gate 侧配置时失败来自更早分支——同样验证了失败路径）"
